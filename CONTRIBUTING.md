@@ -27,5 +27,7 @@ losing one on any path is a compile error. It is not part of CI.
   `src/face.rs` or `src/camera.rs`.
 - The daemon must not wake up or open the camera without input, and must close the camera between
   checks.
+- Pictures stay in the sandboxed process: never write, log or send them, and drop them as soon as
+  they are numbers. No network code.
 - Every `unsafe` block needs a `SAFETY` comment.
 - Add user-visible changes to `CHANGELOG.md`.

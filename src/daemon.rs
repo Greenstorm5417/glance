@@ -1,10 +1,10 @@
 //! The resident part. It sleeps until there is input, checks who is there while it lasts,
 //! and starts the screen locker when that is a stranger.
 
+use crate::checker::Checker;
 use crate::config::Config;
 use crate::sched::Schedule;
 use crate::verdict::Verdict;
-use crate::vision::Watcher;
 use crate::wayland::Idle;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -17,7 +17,7 @@ const LOCK_RETRY: Duration = Duration::from_secs(1);
 
 struct Daemon<'a> {
     cfg: &'a Config,
-    watcher: Watcher<'a>,
+    checker: Checker,
     dry_run: bool,
     start: Instant,
     sched: Schedule,
@@ -29,8 +29,6 @@ struct Daemon<'a> {
     failed_locks: u32,
     /// Since when checks in a row have found no clear face.
     empty_since: Option<Duration>,
-    /// Last problem logged, so that it is not repeated every second.
-    last_error: String,
     /// A dry run has already reported this stranger.
     reported: bool,
 }
@@ -49,6 +47,7 @@ pub fn run(cfg: &Config, dry_run: bool) -> io::Result<()> {
             )));
         }
     }
+    let checker = Checker::start(cfg)?;
     // The locker is started by a script that exits. As subreaper we inherit the locker
     // and see its exit status: 0 means the password was right.
     // SAFETY: plain syscalls on a local signal set.
@@ -63,12 +62,11 @@ pub fn run(cfg: &Config, dry_run: bool) -> io::Result<()> {
     if signals < 0 {
         return Err(io::Error::last_os_error());
     }
-    let watcher = Watcher::new(cfg)?;
     let mut idle = Idle::connect(1000)?;
     let sched = Schedule::new(cfg.interval);
     let mut d = Daemon {
         cfg,
-        watcher,
+        checker,
         dry_run,
         start: Instant::now(),
         sched,
@@ -76,7 +74,6 @@ pub fn run(cfg: &Config, dry_run: bool) -> io::Result<()> {
         locker: None,
         failed_locks: 0,
         empty_since: None,
-        last_error: String::new(),
         reported: false,
     };
     eprintln!(
@@ -108,9 +105,9 @@ pub fn run(cfg: &Config, dry_run: bool) -> io::Result<()> {
             let mut sink = [0u8; 128];
             // SAFETY: reads into a buffer of the given size.
             unsafe { libc::read(signals, sink.as_mut_ptr().cast(), sink.len()) };
-            d.reap();
+            d.reap()?;
         }
-        d.tick();
+        d.tick()?;
     }
 }
 
@@ -130,31 +127,33 @@ impl Daemon<'_> {
         self.sched.wait(now)
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> io::Result<()> {
         let now = self.now();
         if let Some(t) = self.verify {
             if now >= t {
                 self.verify_lock();
             }
-            return;
+            return Ok(());
         }
         if self.locker.is_none() && self.sched.wait(now) == Some(Duration::ZERO) {
-            if find_locker(&self.cfg.locker_process).is_none() {
-                let r = self.watcher.check();
-                self.checked(r);
+            if find_locker(&self.cfg.locker_process).is_none()
+                && let Some(v) = self.checker.check()?
+            {
+                self.checked(v);
             }
             // Count the pause from the end of the check.
             self.sched.checked(self.now());
         }
+        Ok(())
     }
 
-    fn reap(&mut self) {
+    fn reap(&mut self) -> io::Result<()> {
         loop {
             let mut status = 0;
             // SAFETY: status is a valid out-pointer.
             let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if pid <= 0 {
-                return;
+                return Ok(());
             }
             let status = ExitStatus::from_raw(status);
             if self.locker == Some(pid) {
@@ -162,10 +161,8 @@ impl Daemon<'_> {
                 if status.success() {
                     eprintln!("glance: unlocked with the password");
                     self.empty_since = None;
-                    if self.cfg.learn
-                        && let Err(e) = self.watcher.relearn()
-                    {
-                        eprintln!("glance: could not learn: {e}");
+                    if self.cfg.learn {
+                        self.checker.relearn()?;
                     }
                     self.sched.checked(self.now());
                 } else {
@@ -177,20 +174,8 @@ impl Daemon<'_> {
         }
     }
 
-    fn checked(&mut self, result: io::Result<Verdict>) {
+    fn checked(&mut self, verdict: Verdict) {
         let now = self.now();
-        let verdict = match result {
-            Ok(v) => v,
-            Err(e) => {
-                let e = e.to_string();
-                if self.last_error != e {
-                    eprintln!("glance: check failed, not locking: {e}");
-                    self.last_error = e;
-                }
-                return;
-            }
-        };
-        self.last_error.clear();
         if verdict != Verdict::NoFace {
             self.empty_since = None;
         }

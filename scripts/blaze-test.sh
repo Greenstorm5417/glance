@@ -8,6 +8,9 @@
 # The tests run without the linear attributes: in blaze 0.20261222.2, one linear type
 # anywhere in a crate makes unrelated `iter.collect()` calls return empty Vecs at run time.
 # Checking is not affected, and neither is the real binary, which cargo builds.
+#
+# The sandbox test is left to `cargo test`: blaze confines the tests it runs, and glance
+# cannot set up its own sandbox inside that one.
 set -eu
 cd "$(dirname "$0")/.."
 blaze=${BLAZE:-$HOME/.blaze/bin/blaze}
@@ -19,6 +22,8 @@ cp -r "$tmp/plain" "$tmp/good"
 # blaze has no feature flag, so the copy gets `linear` as its default feature.
 sed -i 's/^linear = \[\]/default = ["linear"]\nlinear = []/' "$tmp/good/Cargo.toml"
 for d in frame emitter camera; do cp -r "$tmp/good" "$tmp/$d"; done
+sed -i 's/cfg_attr(miri, ignore = "Miri has no seccomp")/ignore = "confined by blaze"/' \
+    "$tmp/plain/src/sandbox.rs"
 
 # Lose a frame when the second capture fails; forget the emitter; forget the camera.
 sed -i '/Err(e) => {/{n;s/self.give_back(a)?;/let _ = \&a;/}' "$tmp/frame/src/camera.rs"

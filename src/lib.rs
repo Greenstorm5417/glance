@@ -1,9 +1,11 @@
 pub mod camera;
+pub mod checker;
 pub mod config;
 pub mod daemon;
 pub mod face;
 pub mod gallery;
 pub mod nn;
+pub mod sandbox;
 pub mod sched;
 pub mod verdict;
 pub mod vision;

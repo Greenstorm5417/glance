@@ -4,6 +4,7 @@ use crate::camera::{Camera, image};
 use crate::config::Config;
 use crate::face::{Detector, Embedder, Embedding, Face, Image, align, dot};
 use crate::gallery::{Gallery, MAX_ENROLLED};
+use crate::sandbox;
 use crate::verdict::{Judge, LIMIT, Seen, Verdict};
 use std::io::{self, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,9 +22,7 @@ fn unix_now() -> u64 {
 struct Eyes<'a> {
     cfg: &'a Config,
     det: Detector,
-    /// Loaded only once a face is worth recognising.
-    emb: Option<Embedder>,
-    px: Vec<u8>,
+    emb: Embedder,
 }
 
 /// A clear face.
@@ -35,64 +34,58 @@ struct Look {
 
 impl<'a> Eyes<'a> {
     fn new(cfg: &'a Config) -> io::Result<Eyes<'a>> {
-        Ok(Eyes {
+        let eyes = Eyes {
             cfg,
             det: Detector::open(&cfg.data.join("yunet.flm"))?,
-            emb: None,
-            px: Vec::new(),
-        })
+            emb: Embedder::open(&cfg.data.join("sface.flm"))?,
+        };
+        // Whoever has eyes has no network.
+        sandbox::enter(&cfg.data)?;
+        Ok(eyes)
     }
 
-    fn embedder(&mut self) -> io::Result<&Embedder> {
-        if self.emb.is_none() {
-            self.emb = Some(Embedder::open(&self.cfg.data.join("sface.flm"))?);
-        }
-        Ok(self.emb.as_ref().unwrap())
-    }
-
-    fn clear(&self, f: &Face) -> bool {
-        let img = image(&self.px);
+    fn clear(&self, img: Image, f: &Face) -> bool {
         f.eye_dist() >= self.cfg.min_face && f.is_frontal() && f.inside(img) && well_lit(img, f)
     }
 
-    /// Faces in the current picture, largest first.
-    fn faces(&self) -> Vec<Face> {
-        let mut v = self.det.detect(image(&self.px));
+    /// Faces in a picture, largest first.
+    fn faces(&self, img: Image) -> Vec<Face> {
+        let mut v = self.det.detect(img);
         v.sort_by(|a, b| b.rect[2].total_cmp(&a.rect[2]));
         v
     }
 
-    fn look(&mut self, f: &Face, g: &Gallery) -> io::Result<Look> {
-        let crop = align(image(&self.px), f);
-        let plain = self.embedder()?.embed(&crop);
-        Ok(Look {
+    fn look(&self, img: Image, f: &Face, g: &Gallery) -> Look {
+        let crop = align(img, f);
+        let plain = self.emb.embed(&crop);
+        Look {
             score: g.score(&plain),
             plain,
             crop,
-        })
+        }
     }
 
     /// Steadier embedding, used before calling anyone a stranger and for templates.
-    fn refine(&mut self, l: &Look) -> io::Result<Embedding> {
-        Ok(self.embedder()?.embed_mirrored(&l.crop, &l.plain))
+    fn refine(&self, l: &Look) -> Embedding {
+        self.emb.embed_mirrored(&l.crop, &l.plain)
     }
 
-    fn observe(&mut self, g: &Gallery, accept: f32) -> io::Result<(Seen, Option<Look>)> {
-        let faces = self.faces();
+    fn observe(&self, img: Image, g: &Gallery, accept: f32) -> (Seen, Option<Look>) {
+        let faces = self.faces(img);
         let Some(biggest) = faces.first().map(|f| f.rect[2]) else {
-            return Ok((Seen::Nothing, None));
+            return (Seen::Nothing, None);
         };
         let mut best: Option<Look> = None;
         let mut unclear = false;
         for f in faces.iter().take(MAX_FACES) {
-            if !self.clear(f) {
+            if !self.clear(img, f) {
                 // Someone just as close whose face cannot be read may be the owner.
                 unclear |= f.rect[2] > 0.6 * biggest;
                 continue;
             }
-            let mut l = self.look(f, g)?;
+            let mut l = self.look(img, f, g);
             if l.score < accept {
-                l.plain = self.refine(&l)?;
+                l.plain = self.refine(&l);
                 l.score = g.score(&l.plain);
             }
             if best.as_ref().is_none_or(|b| l.score > b.score) {
@@ -102,10 +95,10 @@ impl<'a> Eyes<'a> {
                 break;
             }
         }
-        Ok(match best {
+        match best {
             Some(l) if l.score >= accept || !unclear => (Seen::Face(l.score), Some(l)),
             _ => (Seen::Unclear, None),
-        })
+        }
     }
 }
 
@@ -136,8 +129,7 @@ pub struct Watcher<'a> {
 
 impl<'a> Watcher<'a> {
     pub fn new(cfg: &'a Config) -> io::Result<Watcher<'a>> {
-        let mut eyes = Eyes::new(cfg)?;
-        eyes.embedder()?;
+        let eyes = Eyes::new(cfg)?;
         let owner = cfg.data.join("owner.bin");
         Ok(Watcher {
             stamp: std::fs::metadata(&owner)?.modified()?,
@@ -158,7 +150,7 @@ impl<'a> Watcher<'a> {
 
     fn with_camera(
         &mut self,
-        f: fn(&Camera, &mut Eyes, &mut Gallery) -> io::Result<Verdict>,
+        f: fn(&Camera, &Eyes, &mut Gallery) -> io::Result<Verdict>,
     ) -> io::Result<Verdict> {
         let cfg = self.eyes.cfg;
         let owner = cfg.data.join("owner.bin");
@@ -168,23 +160,22 @@ impl<'a> Watcher<'a> {
             self.stamp = stamp;
         }
         let cam = Camera::open(&cfg.camera)?;
-        let r = f(&cam, &mut self.eyes, &mut self.gallery);
+        let r = f(&cam, &self.eyes, &mut self.gallery);
         cam.close();
         r
     }
 }
 
-fn decide(cam: &Camera, eyes: &mut Eyes, g: &mut Gallery) -> io::Result<Verdict> {
+fn decide(cam: &Camera, eyes: &Eyes, g: &mut Gallery) -> io::Result<Verdict> {
     let mut judge = Judge::new(eyes.cfg.threshold);
     let start = Instant::now();
     let deadline = start + LIMIT + Duration::from_millis(500);
     let mut scores = String::new();
     loop {
-        let lit = cam.picture(&mut eyes.px, deadline)?;
-        let (seen, look) = if lit {
-            eyes.observe(g, judge.accept)?
-        } else {
-            (Seen::Nothing, None)
+        // The picture is gone after this statement; `look` holds at most the face crop.
+        let (seen, look) = match cam.picture(deadline)? {
+            Some(px) => eyes.observe(image(&px), g, judge.accept),
+            None => (Seen::Nothing, None),
         };
         if let Seen::Face(s) = seen {
             scores += &format!(" {s:.2}");
@@ -198,7 +189,7 @@ fn decide(cam: &Camera, eyes: &mut Eyes, g: &mut Gallery) -> io::Result<Verdict>
         if let (Verdict::Owner, Some(l), true) = (v, look, eyes.cfg.learn) {
             // Cheap test first: most checks see a look that is already known.
             if g.clone().learn(&l.plain, false, unix_now()) {
-                let e = eyes.refine(&l)?;
+                let e = eyes.refine(&l);
                 store(eyes.cfg, g, &e, false)?;
             }
         }
@@ -216,22 +207,24 @@ fn store(cfg: &Config, g: &mut Gallery, e: &Embedding, password: bool) -> io::Re
 
 /// The password was just typed: take up to three pictures of a lone face. Scoring uses
 /// the three best templates, so a new look needs three to be recognised by itself.
-fn relearn(cam: &Camera, eyes: &mut Eyes, g: &mut Gallery) -> io::Result<Verdict> {
+fn relearn(cam: &Camera, eyes: &Eyes, g: &mut Gallery) -> io::Result<Verdict> {
     let start = Instant::now();
     let mut got: Vec<Embedding> = Vec::new();
     while start.elapsed() < LIMIT && got.len() < 3 {
-        let lit = cam.picture(&mut eyes.px, start + LIMIT + Duration::from_millis(500))?;
-        if !lit || start.elapsed() < WARM_UP / 3 * (got.len() as u32 + 1) {
+        let Some(px) = cam.picture(start + LIMIT + Duration::from_millis(500))? else {
+            continue;
+        };
+        if start.elapsed() < WARM_UP / 3 * (got.len() as u32 + 1) {
             continue;
         }
-        let faces = eyes.faces();
+        let img = image(&px);
+        let faces = eyes.faces(img);
         if faces.len() > 1 {
             // Two people: the password does not say whose face this is.
             return Ok(Verdict::NoFace);
         }
-        if let Some(f) = faces.first().filter(|f| eyes.clear(f)) {
-            let l = eyes.look(f, g)?;
-            got.push(eyes.refine(&l)?);
+        if let Some(f) = faces.first().filter(|f| eyes.clear(img, f)) {
+            got.push(eyes.refine(&eyes.look(img, f, g)));
         }
     }
     // All pictures must show the same person.
@@ -261,9 +254,9 @@ fn store_all(cfg: &Config, g: &mut Gallery, got: &[Embedding]) -> io::Result<()>
 
 pub fn enroll(cfg: &Config) -> io::Result<()> {
     std::fs::create_dir_all(&cfg.data)?;
-    let mut eyes = Eyes::new(cfg)?;
+    let eyes = Eyes::new(cfg)?;
     let cam = Camera::open(&cfg.camera)?;
-    let r = enroll_with(&cam, &mut eyes);
+    let r = enroll_with(&cam, &eyes);
     cam.close();
     r
 }
@@ -277,7 +270,7 @@ const POSES: [&str; 6] = [
     "Put your glasses on, or take them off (or just look at the screen again)",
 ];
 
-fn enroll_with(cam: &Camera, eyes: &mut Eyes) -> io::Result<()> {
+fn enroll_with(cam: &Camera, eyes: &Eyes) -> io::Result<()> {
     if !cam.is_infrared() {
         println!("Note: this camera has no controllable infrared light, so a photo could fool it.");
     }
@@ -299,15 +292,19 @@ fn enroll_with(cam: &Camera, eyes: &mut Eyes) -> io::Result<()> {
                 break;
             }
             // Frames queued during the prompt are stale; `next` also skips those.
-            if !cam.picture(&mut eyes.px, Instant::now() + Duration::from_secs(3))? || t < next {
+            let Some(px) = cam.picture(Instant::now() + Duration::from_secs(3))? else {
+                continue;
+            };
+            if t < next {
                 continue;
             }
-            let faces = eyes.faces();
+            let img = image(&px);
+            let faces = eyes.faces(img);
             if let [f] = faces[..]
-                && eyes.clear(&f)
+                && eyes.clear(img, &f)
             {
-                let l = eyes.look(&f, &g)?;
-                g.enrolled.push(eyes.refine(&l)?);
+                let l = eyes.look(img, &f, &g);
+                g.enrolled.push(eyes.refine(&l));
                 got += 1;
                 next = t + Duration::from_millis(400);
                 print!("*");
@@ -336,14 +333,14 @@ fn enroll_with(cam: &Camera, eyes: &mut Eyes) -> io::Result<()> {
 /// Print live scores without locking anything.
 pub fn live(cfg: &Config, seconds: u64) -> io::Result<()> {
     let g = Gallery::load(&cfg.data.join("owner.bin"))?;
-    let mut eyes = Eyes::new(cfg)?;
+    let eyes = Eyes::new(cfg)?;
     let cam = Camera::open(&cfg.camera)?;
-    let r = live_with(&cam, &mut eyes, &g, seconds);
+    let r = live_with(&cam, &eyes, &g, seconds);
     cam.close();
     r
 }
 
-fn live_with(cam: &Camera, eyes: &mut Eyes, g: &Gallery, seconds: u64) -> io::Result<()> {
+fn live_with(cam: &Camera, eyes: &Eyes, g: &Gallery, seconds: u64) -> io::Result<()> {
     println!(
         "accept >= {:.2}, stranger < {:.2}",
         eyes.cfg.threshold,
@@ -351,20 +348,21 @@ fn live_with(cam: &Camera, eyes: &mut Eyes, g: &Gallery, seconds: u64) -> io::Re
     );
     let end = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < end {
-        if !cam.picture(&mut eyes.px, Instant::now() + Duration::from_secs(3))? {
+        let Some(px) = cam.picture(Instant::now() + Duration::from_secs(3))? else {
             println!("dark");
             continue;
-        }
+        };
+        let img = image(&px);
         let t = Instant::now();
-        let faces = eyes.faces();
+        let faces = eyes.faces(img);
         let detect = t.elapsed();
         if faces.is_empty() {
             println!("no face");
         }
         for f in &faces {
-            let clear = eyes.clear(f);
+            let clear = eyes.clear(img, f);
             let t = Instant::now();
-            let l = eyes.look(f, g)?;
+            let l = eyes.look(img, f, g);
             println!(
                 "score {:.2}  eyes {:3.0} px  {}  (detect {:.0} ms, recognise {:.0} ms)",
                 l.score,

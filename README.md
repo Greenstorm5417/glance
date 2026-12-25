@@ -7,10 +7,11 @@ A small Wayland daemon that locks the screen when the camera sees somebody who i
 the computer. It works with any screen locker and never unlocks anything: that always takes your
 password.
 
-- **Small:** about 1 MB while waiting and 2 to 3 MB during a check, with everything kept loaded.
+- **Small:** about 1.5 MB while waiting and 3 to 4 MB during a check, with everything kept loaded.
 - **Idle when you are:** it checks only while there is input, and sees that there was input,
   never which keys.
-- **Local:** nothing leaves the computer, and pictures are never stored.
+- **Private:** pictures never reach the disk or the network, and are wiped from memory once they
+  have been turned into numbers. See [Privacy](#privacy).
 - **Adapts:** it learns new looks without letting a stranger train it.
 
 ## Requirements
@@ -94,6 +95,23 @@ mapped from disk and dropped layer by layer.
 
 This follows [Biometric Backdoors](https://arxiv.org/abs/1905.09162) on template poisoning and
 [arXiv:1911.12688](https://arxiv.org/abs/1911.12688) on updating templates.
+
+## Privacy
+
+Pictures are handled only by a separate process, which gives up these rights before it opens the
+camera. The kernel enforces this, and the process cannot undo it:
+
+- **No network:** it cannot create a socket of any kind or start another program (seccomp).
+- **No pictures on disk:** it can write files only in `~/.local/share/glance` (Landlock, Linux 5.13 or
+  newer), and the only thing the code writes there is `owner.bin`, which holds numbers. Its memory
+  is kept out of swap and core dumps.
+- **No pictures kept:** each picture is wiped before the next one is taken, a face crop at the latest
+  when the check ends, and the camera buffers when the camera closes.
+
+The daemon itself never sees a picture, only "owner", "stranger" or "no face". It has no network code
+and talks only to the compositor, but it is not sandboxed, because the screen locker it starts would
+inherit the restrictions and could no longer check your password. Only `scripts/fetch-models.sh`, which
+the installer runs, downloads anything.
 
 ## Limits
 

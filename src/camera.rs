@@ -9,6 +9,7 @@
 //! requeue a frame or restore the emitter is a compile error.
 
 use crate::face::Image;
+use crate::sandbox::wipe;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -284,14 +285,14 @@ impl Camera {
         unsafe { std::slice::from_raw_parts(self.maps[f.index as usize], self.map_len) }
     }
 
-    /// Capture one picture into `out`. Returns false if it was too dark to use.
-    pub fn picture(&self, out: &mut Vec<u8>, deadline: Instant) -> io::Result<bool> {
-        out.resize(W * H, 0);
+    /// Capture one picture. None if it was too dark to use. It is wiped when dropped.
+    pub fn picture(&self, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
+        let mut out = vec![0; W * H];
         let a = self.take(deadline)?;
         if self.emitter.is_none() {
-            let light = self.copy(self.pixels(&a), None, out);
+            let light = self.copy(self.pixels(&a), None, &mut out);
             self.give_back(a)?;
-            return Ok(light > 8);
+            return Ok((light > 8).then_some(out));
         }
         let b = match self.take(deadline) {
             Ok(b) => b,
@@ -306,11 +307,11 @@ impl Camera {
         } else {
             (pb, pa)
         };
-        let light = self.copy(lit, Some(dark), out);
+        let light = self.copy(lit, Some(dark), &mut out);
         let first = self.give_back(a);
         self.give_back(b)?;
         first?;
-        Ok(light > 3)
+        Ok((light > 3).then_some(out))
     }
 
     /// Copy luma, minus the dark frame if there is one. Returns the mean brightness.
@@ -344,10 +345,12 @@ impl Camera {
 
 fn shut_down(file: &File, emitter: Option<Emitter>, maps: [*const u8; BUFFERS], map_len: usize) {
     let mut off = CAPTURE;
-    // SAFETY: STREAMOFF takes an int; the maps are ours and unused from here on.
+    // SAFETY: STREAMOFF takes an int and stops the driver writing; the maps are writable,
+    // ours and unused from here on.
     unsafe {
         let _ = ioctl(file, STREAMOFF, &mut off);
         for m in maps {
+            wipe(m as *mut u8, map_len);
             libc::munmap(m as *mut c_void, map_len);
         }
     }
@@ -414,7 +417,7 @@ fn map_buffers(f: &File) -> io::Result<([*const u8; BUFFERS], usize)> {
             libc::mmap(
                 std::ptr::null_mut(),
                 b.length as usize,
-                libc::PROT_READ,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 f.as_raw_fd(),
                 (b.offset & 0xffff_ffff) as _,
