@@ -1,0 +1,27 @@
+[package]
+name = "glance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Greenstorm5417"]
+description = "Low-memory Wayland daemon that locks the screen when a stranger uses the computer"
+repository = "https://github.com/Greenstorm5417/glance"
+readme = "README.md"
+keywords = ["wayland", "face-recognition", "screen-lock", "infrared", "privacy"]
+categories = ["command-line-utilities", "computer-vision"]
+publish = false
+
+[features]
+# Set only by scripts/blaze-test.sh: makes hardware resources blaze linear types.
+linear = []
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

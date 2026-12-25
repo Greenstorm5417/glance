@@ -1,0 +1,9 @@
+# Copy to ~/.config/glance/config. Every line is optional; these are the defaults.
+camera          /dev/video2
+interval        1           # pause between checks in seconds, while there is input
+threshold       0.42        # score needed to count as you; "glance test" shows live scores
+min_face        28          # smallest distance between the eyes, in pixels, to judge a face
+lock_on_no_face off         # on: also lock after 5 seconds of input without a clear face
+learn           on          # learn new looks
+lock_command    swaylock    # any screen locker, with arguments if needed
+# locker_process swaylock   # process name of the locker; needed if lock_command is a script

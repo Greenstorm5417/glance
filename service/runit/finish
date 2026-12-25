@@ -1,0 +1,3 @@
+#!/bin/sh
+# Do not spin if the camera, the compositor or the enrolment is missing.
+sleep 5

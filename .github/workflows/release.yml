@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+      - name: Check that the tag matches the version
+        run: test "$GITHUB_REF_NAME" = "v$(cargo +stable metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+      - run: cargo +stable test --release --locked
+      - run: cargo +stable build --release --locked
+      - name: Package
+        run: |
+          name="glance-$GITHUB_REF_NAME-x86_64-linux"
+          mkdir "$name"
+          cp target/x86_64-unknown-linux-musl/release/glance README.md LICENSE CHANGELOG.md glance.conf.example "$name/"
+          cp -r service "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          files: glance-*.tar.gz*
+          generate_release_notes: true

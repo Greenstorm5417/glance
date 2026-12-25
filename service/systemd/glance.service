@@ -1,0 +1,14 @@
+[Unit]
+Description=Lock the screen when a stranger uses the computer
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/glance daemon
+Restart=always
+RestartSec=5
+# Stopping or restarting glance must never kill a running screen locker.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

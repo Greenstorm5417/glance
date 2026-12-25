@@ -1,0 +1,5 @@
+#!/bin/sh
+dir="$XDG_RUNTIME_DIR/glance/log"
+mkdir -p "$dir"
+printf 's1048576\nn2\n' >"$dir/config"
+exec svlogd -tt "$dir"
